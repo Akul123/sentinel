@@ -1,48 +1,98 @@
-# SentinelXDP v0.1 — C + Rust
+# SentinelXDP
 
-Educational ingress IPv4 firewall. C runs in the Linux XDP hook; Rust owns the userspace loader, rules and statistics. No Go or C userspace application code (libbpf itself is a native C dependency). Shell is used only for test orchestration. This is a starter, not a production security boundary.
+A small XDP firewall I built to learn eBPF properly. The packet path is C running
+in the Linux XDP hook; the loader, rules and stats are Rust. It's aimed at people
+learning XDP — the code is deliberately small enough to read in one sitting.
 
-## Setup
-Use a disposable Ubuntu 24.04 x86-64 VM with a recent kernel, root access and network access to crates.io. Do not attach to your SSH or production interface.
+Current state: v0.1, source-IP blocking for IPv4 and IPv6, learning project,
+not production.
+
+## Getting started
+
+You'll need a recent Clang with BPF support, libbpf headers, and stable Rust.
 
 ```sh
 sudo apt update
-sudo apt install build-essential clang llvm libelf-dev zlib1g-dev libbpf-dev pkg-config iproute2 iputils-ping make
+sudo apt install build-essential clang llvm libelf-dev zlib1g-dev \
+  libbpf-dev pkg-config iproute2 iputils-ping make
+
+# install Rust from https://rustup.rs, then restart your shell
+# sanity check: clang --print-targets should list bpf
 ```
-Install stable Rust from https://rustup.rs/ and restart the shell. Ensure `clang` is the distribution compiler with BPF support (`clang --print-targets`).
+
+Then:
 
 ```sh
-make test
-make build
-make integration
+make test          # Rust unit tests
+make build         # builds the eBPF object and the CLI
+make integration   # runs the Python netns test (needs root)
 ```
-The build script uses libbpf-cargo to compile the C source and generate Rust skeleton bindings in Cargo's OUT_DIR. libbpf-rs loads the object and attaches the program. The include path in build.rs targets x86-64 Ubuntu; adjust for other distributions/architectures. No nightly Rust is required. Dependencies are constrained to the 0.24 libbpf family; the first successful Cargo build generates Cargo.lock. Commit that lockfile for reproducibility.
 
-## Architecture and learning path
-1. Read sentinel-ebpf/sentinel.bpf.c. XDP runs before the normal IP stack on ingress. The program checks packet bounds before reading Ethernet, up to two VLAN tags, and the IPv4 base header. It checks version, header length and declared total length. It returns XDP_PASS or XDP_DROP. It does not inspect transport payloads or validate checksums.
-2. Read sentinel-common/src/lib.rs. The map key is four network-order bytes, not a host-endian integer. Counter values are two native-endian u64 fields in C order. Rust decodes bytes explicitly, avoiding unsafe casts and alignment assumptions. Unit tests cover the encoding and truncated values.
-3. Read sentinel-cli/build.rs and src/main.rs. Cargo workspaces share dependency resolution. The generated skeleton exposes typed program and map handles. MaybeUninit provides storage for the skeleton's open object; ownership and lifetimes keep it alive. Result and ? propagate failures; Context explains the failing operation. The link is an RAII resource: normal exit or process termination closes its FD and detaches the program. No persistent pinning is used.
-4. Read tests/netns.sh. Two isolated namespaces connected by a veth pair emulate sender and receiver. The test checks pass, block, counters, unblock, and cleanup. It requires root with network and BPF capabilities. Native XDP BPF-link attachment must be supported by the test interface/kernel; there is no generic fallback in v0.1.
+How the build fits together: `libbpf-cargo` compiles the C file and generates
+typed skeleton bindings into Cargo's `OUT_DIR`; `libbpf-rs` opens the object and
+attaches the program. No nightly Rust required. One rough edge: the include
+path in `build.rs` is hardcoded for x86-64 Ubuntu — it'll need adjusting
+elsewhere. Dependencies are pinned to the 0.24 libbpf family, and the first
+build produces a `Cargo.lock` you should commit.
 
-## CLI
-On an isolated interface, run `sudo target/release/sentinel-cli --interface YOUR_TEST_VETH`. Commands:
+## Running it
 
-- `stats`: four lines with packet and byte totals, aggregated across possible CPUs.
-- `block 192.0.2.1`: insert an exact IPv4 source address into the hash map.
-- `unblock 192.0.2.1`: delete the address.
-- `list`: list blocked addresses.
-- `quit`: exit and detach. EOF also exits.
+On a throwaway interface (see `tests/netns.py` for one), start the CLI as root:
 
-The map is live: updates do not require reloading the program. Each CPU has its own counter slot, avoiding shared counter contention. Reads are not atomic snapshots across CPUs. Bytes are XDP-visible frame lengths, not wire lengths. The categories are exclusive: pass is accepted IPv4, drop is blocked IPv4, malformed is rejected headers (including more than two VLAN tags), other is accepted non-IPv4. Total traffic is the sum of all four. ARP and IPv6 pass, so this is not a comprehensive firewall. Source IP can be spoofed. IPv4 fragments are filtered by source but not reassembled. No stateful filtering, CIDR, egress protection, rate limiting, persistence, or authentication is implemented.
+```sh
+sudo target/release/sentinel-cli --interface YOUR_TEST_VETH
+```
 
-## Troubleshooting
-- Missing asm/types.h: check the multiarch include path in build.rs.
-- No BPF target: install distro clang and ensure it is first on PATH.
-- Permission denied: use a VM with BPF and network privileges; root in a restricted container is insufficient.
-- Attach fails: check driver XDP support and existing XDP programs. Do not force replacement.
-- Verifier rejects program: inspect libbpf diagnostics and simplify pointer bounds checks; C source checks are not a substitute for kernel verification.
+Commands:
 
-## Next steps
-Add parser test vectors via BPF_PROG_TEST_RUN, IPv6 and CIDR policies, then rate limiting and ring-buffer telemetry. Benchmark only after correctness is verified. Learn Rust traits and error types by separating the CLI from a reusable control-plane library.
+- `stats` — four lines of packet/byte totals across CPUs
+- `block <ipv4/ipv6 address>` — add an exact source IP to the hash map
+- `unblock <ipv4/ipv6 address>` — remove it
+- `list` — show blocked addresses
+- `quit` — detach and exit (EOF also works)
 
-References: https://github.com/libbpf/libbpf-rs ; https://docs.kernel.org/bpf/ ; https://doc.rust-lang.org/book/ .
+The map is live, so `block`/`unblock` take effect immediately — no reload.
+Counters are per-CPU to avoid cache-line contention, which means a `stats`
+read isn't an atomic snapshot across CPUs. Also worth knowing: bytes are
+XDP-visible frame lengths, not wire lengths.
+
+The four categories are exclusive: `pass` is accepted IPv4, `drop` is blocked
+IPv4, `malformed` is rejected headers (including more than two VLAN tags),
+and `other` is accepted non-IPv4. Total traffic is their sum.
+
+## How it's put together (reading order)
+
+1. `sentinel-ebpf/sentinel.bpf.c` — start here. XDP runs on ingress, before the
+   normal IP stack, so you're deciding `PASS` or `DROP` on raw bytes. The program
+   checks bounds before reading Ethernet, up to two VLAN tags, and the IPv4 base
+   header, then validates version, header length and declared total length.
+   That's it — no transport payloads, no checksum validation.
+2. `sentinel-common/src/lib.rs` — the shared wire format. The map key is four
+   network-order bytes, not a host integer, and counters are two native-endian
+   `u64`s in C order. Rust decodes explicitly so there are no unsafe casts or
+   alignment assumptions. Unit tests cover the encoding and truncated values.
+3. `sentinel-cli/build.rs` and `src/main.rs` — the userspace side. The generated
+   skeleton gives typed handles to the program and maps; `MaybeUninit` holds the
+   open object and lifetimes keep it alive. The link is RAII: when the process
+   exits, the FD closes and the program detaches. Nothing is pinned.
+4. `tests/netns.py` — two isolated namespaces (`netns_a`, `netns_b`) joined by a
+   veth pair. The CLI runs on `netns_b` and `netns_a` pings it before and after
+   `block`/`unblock`, covering IPv4, IPv6 and 802.1Q VLAN traffic. Needs root
+   with network and BPF capabilities and a kernel/interface that supports
+   native XDP BPF-link attachment — there's no generic fallback. The 802.1QinQ
+   test is present but commented out: XDP doesn't see the outer tag on QinQ
+   packets, so that one has to move to TC eBPF later.
+
+## Limitations (please read before pointing it at anything real)
+
+- ARP still passes through; filtering is IPv4/IPv6 source addresses only.
+- The source IP can be spoofed — this is stateless source matching.
+- IPv4 fragments are filtered by source, not reassembled.
+- No CIDR ranges, no egress protection, no rate limiting.
+- No persistence, no authentication.
+- No stateful connection tracking.
+
+## Where it's going
+
+See `TODO.md`: IPv6 extension headers and transport protocols are next, then
+CIDRs, rate limiting and the rest. Suggestions and issues are welcome.
