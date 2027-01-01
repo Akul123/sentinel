@@ -1,0 +1,3 @@
+[workspace]
+members = ["sentinel-common", "sentinel-cli"]
+resolver = "2"

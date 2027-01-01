@@ -1,0 +1,11 @@
+[package]
+name = "sentinel-cli"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+libbpf-rs = "0.24"
+sentinel-common = { path = "../sentinel-common" }
+[build-dependencies]
+libbpf-cargo = "0.24"
